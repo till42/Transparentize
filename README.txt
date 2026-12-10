@@ -51,6 +51,9 @@ cuts off hair tips and skin bits (model approx. 900 MB, downloaded once on the f
 %USERPROFILE%\.cache\huggingface; it adds roughly half a minute per image). Works best when the
 face is clearly visible; with hats, hair strands across the eyes or strongly stylised faces some
 parts may need a quick touch-up on the mask. If no face is found, only the PNG is saved.
+An anime face parser (AnimeSeg by suzukimain, approx. 870 MB, downloaded once on the first PSD
+run) tells hair from lashes and brows. It has no licence statement yet - it is used here for
+evaluation only.
 After updating the app, the first start installs the new packages once (a few minutes; the
 Segment Anything packages are approx. 1 GB).
 

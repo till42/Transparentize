@@ -102,6 +102,88 @@ def get_sam(log=print):
     return _sam or None
 
 
+# --- face parsing (AnimeSeg by suzukimain, https://huggingface.co/suzukimain/AnimeSeg) ---------
+# labels every pixel of an anime face: hair, eyes, eyebrows, mouth, ... Used to tell hair from lashes
+# and brows. Evaluation only: the model has no licence statement yet.
+PARSER_REPO = 'suzukimain/AnimeSeg'
+PARSER_FILE = 'models/anime_seg_mask2former_v4.safetensors'
+PARSER_BASE = 'facebook/mask2former-swin-large-ade-semantic'
+PARSER_SIZE = 768
+PARSE = {'hair': [3], 'eye': [4, 5], 'brow': [6, 7]}
+_parser = None
+
+
+def _parser_key(k):
+    """The checkpoint was saved with an older transformers version: map its Swin backbone names."""
+    import re
+    p = 'model.pixel_level_module.encoder.'
+    if k.startswith(p) and not k.startswith(p + 'swin.'):
+        r = k[len(p):]
+        if not r.startswith('hidden_states_norms'):
+            r = 'swin.' + r
+        for a, b in (('attention.self.query', 'attention.q_proj'), ('attention.self.key', 'attention.k_proj'),
+                     ('attention.self.value', 'attention.v_proj'), ('attention.output.dense', 'attention.o_proj'),
+                     ('attention.self.relative_position_bias_table',
+                      'attention.relative_position_bias.relative_position_bias_table'),
+                     ('intermediate.dense', 'mlp.fc1')):
+            r = r.replace(a, b)
+        r = re.sub(r'(blocks\.\d+)\.output\.dense', r'\1.mlp.fc2', r)
+        k = p + r
+    return k
+
+
+def get_parser(log=print):
+    """Loads the anime face parser (downloaded once, approx. 870 MB). None if not available."""
+    global _parser
+    if _parser is None:
+        try:
+            os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+            import torch
+            from huggingface_hub import hf_hub_download
+            from safetensors.torch import load_file
+            from transformers import Mask2FormerConfig, Mask2FormerForUniversalSegmentation
+            log('Loading the anime face parser (approx. 870 MB download on the very first run) …')
+            cfg = Mask2FormerConfig.from_pretrained(PARSER_BASE)
+            cfg.num_labels = 12
+            model = Mask2FormerForUniversalSegmentation(cfg)
+            model.class_predictor = torch.nn.Linear(int(cfg.hidden_dim), 13)
+            sd = load_file(hf_hub_download(PARSER_REPO, PARSER_FILE))
+            sd = {_parser_key(k): v for k, v in sd.items()
+                  if 'relative_position_index' not in k and k != 'criterion.empty_weight'}
+            missing, _ = model.load_state_dict(sd, strict=False)
+            if len([m for m in missing if 'layernorm' not in m and 'criterion' not in m]) > 0:
+                raise RuntimeError(f'{len(missing)} weights missing')
+            _parser = (model.eval(), torch)
+        except Exception as e:  # noqa
+            log(f'Face parser not available ({e}) - continuing without it')
+            _parser = False
+    return _parser or None
+
+
+def parse_face(parser, I):
+    """Probability per label group (hair, eye, brow, mouth, face) for every pixel of I (H,W,3)."""
+    model, torch = parser
+    h, w = I.shape[:2]
+    n = max(h, w)                       # the model works on squares: pad with white
+    sq = np.full((n, n, 3), 255, np.uint8)
+    sq[:h, :w] = I.round().clip(0, 255).astype(np.uint8)
+    img = Image.fromarray(sq).resize((PARSER_SIZE, PARSER_SIZE), Image.BILINEAR)
+    x = (np.asarray(img, np.float32) / 255 - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
+    t = torch.from_numpy(x.transpose(2, 0, 1)[None].astype(np.float32))
+    with torch.no_grad():
+        out = model(pixel_values=t)
+        cls = torch.softmax(out.class_queries_logits, -1)[..., :12]
+        msk = torch.nn.functional.interpolate(out.masks_queries_logits, size=(PARSER_SIZE, PARSER_SIZE),
+                                              mode='bilinear', align_corners=False).sigmoid()
+        prob = torch.einsum('bqc,bqhw->bchw', cls, msk)[0]
+        prob = (prob / prob.sum(0, keepdim=True).clamp(min=1e-6)).numpy()
+    res = {}
+    for g, ids in PARSE.items():
+        pg = prob[ids].sum(0)
+        res[g] = np.asarray(Image.fromarray(pg.astype(np.float32)).resize((n, n), Image.BILINEAR))[:h, :w]
+    return res
+
+
 def _spread_points(mask, k, rng):
     """k points spread over a mask (farthest-point sampling), as [x, y]."""
     ys, xs = np.nonzero(mask)
@@ -407,11 +489,12 @@ def _sam_cleanup(sam, I, solid, n, F, reg, core, extra_pos, extra_neg, log):
     return keep if keep.any() else solid
 
 
-def split_face(rgba, lm, log=print, sam=None):
+def split_face(rgba, lm, log=print, sam=None, parser=None):
     """Splits an RGBA image into a blank-face character and facial part layers.
 
     Returns (character RGBA, [(name, RGBA crop, mask L, left, top), ...]) or None if no face was found.
     sam: Segment Anything (get_sam()) to clean up the parts, or None.
+    parser: the anime face parser (get_parser()) to tell hair from lashes and brows, or None.
     """
     rgba = rgba.convert('RGBA')
     full = np.asarray(rgba, np.float32)
@@ -532,6 +615,18 @@ def split_face(rgba, lm, log=print, sam=None):
     def strong_dark_line(m):
         return strong0 & m
 
+    # face parser: what is hair, eye, brow (coarse, but knows hair from lashes and brows)
+    pl = None
+    if parser is not None:
+        try:
+            pl = parse_face(parser, I)
+        except Exception as e:  # noqa
+            log(f'  face parser failed ({e})')
+    if pl is not None:
+        hair_lab = (pl['hair'] > 0.5) & (pl['eye'] < 0.3) & (pl['brow'] < 0.3)
+        hair_mass |= hair_lab & strong & darker
+        hairy |= hair_lab & strong
+
     total = np.zeros(shape, np.float32)
     found = []
     small_hole = np.pi * (F * 0.008) ** 2
@@ -644,11 +739,35 @@ def split_face(rgba, lm, log=print, sam=None):
                 if n in eye_ext and sm.sum() >= 0.5 * solid.sum():
                     near_sm = ndimage.binary_dilation(sm, iterations=max(2, int(F * 0.01)))
                     solid = solid & ~(eye_ext[n] & ~near_sm)
+        if pl is not None:
+            key = 'eye' if n.startswith('Eye') else 'brow' if n.startswith('Brow') else None
+            if key:
+                zone = ndimage.binary_dilation(pl[key] > 0.35, structure=_disk(F * 0.008))
+                # the parser's zone for this part (it may find the other side's part too: keep
+                # the zone pieces that overlap what was found here)
+                zl, zk = ndimage.label(zone)
+                if zk:
+                    zone = np.isin(zl, np.unique(zl[zone & solid])[1:])
+                kept = solid & zone
+                if key == 'eye':
+                    # the parser's eye includes the lashes: what lies clearly outside it is brow,
+                    # hair or skin
+                    cut = solid & ~ndimage.binary_dilation(zone, structure=_disk(F * 0.012))
+                else:
+                    cut = solid & ~zone & (hair_lab | (pl['eye'] > 0.5))
+                if kept.sum() >= 0.4 * solid.sum():
+                    solid = solid & ~cut          # hair (and the neighbouring part) out
         if n.startswith('Eye'):
             # lashes: dark strokes connected to the eye, a short way out (also where they run
-            # towards the hair), but not into thick dark masses (the hair itself)
+            # towards the hair), but not into thick dark masses (the hair itself) - unless the
+            # face parser says they are part of the eye
             very_dark = I @ lum < S @ lum - 45
-            lash = strong & darker & ~hair_mass & (A > 0.5) & ~claimed & (~skin | very_dark)
+            lash = strong & darker & (A > 0.5) & ~claimed & (~skin | very_dark)
+            if pl is not None:
+                lash &= (~hair_mass & (pl['hair'] < pl['eye'] + 0.3)) | (pl['eye'] > 0.35)
+                lash &= pl['brow'] < 0.5
+            else:
+                lash &= ~hair_mass
             lash &= ndimage.distance_transform_edt(~solid) <= F * 0.03
             solid = ndimage.binary_propagation(solid, mask=lash | solid)
         if sam is not None and n in SAM_PARTS:
@@ -735,12 +854,12 @@ def save_psd(path, original, character, parts):
     psd.save(path)
 
 
-def make_psd(png_path, psd_path, lm, log=print, sam=None):
+def make_psd(png_path, psd_path, lm, log=print, sam=None, parser=None):
     """Reads a transparent PNG and writes the layered PSD next to it. Returns an info text."""
     im = Image.open(png_path)
     im.load()
     im = im.convert('RGBA')
-    res = split_face(im, lm, log, sam)
+    res = split_face(im, lm, log, sam, parser)
     if res is None:
         return 'no face found – no PSD'
     character, parts = res
@@ -755,4 +874,4 @@ if __name__ == '__main__':
         sys.exit(1)
     src = sys.argv[1]
     dst = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(src)[0] + '.psd'
-    print(make_psd(src, dst, get_landmarker(), sam=get_sam()))
+    print(make_psd(src, dst, get_landmarker(), sam=get_sam(), parser=get_parser()))

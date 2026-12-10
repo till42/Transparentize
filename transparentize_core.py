@@ -312,6 +312,7 @@ def process_folder(src, dst, same_crop=True, trim=True, pad=40, scale=1.0, psd=F
             import face_layers
             lm = face_layers.get_landmarker(log)
             sam = face_layers.get_sam(log)
+            parser = face_layers.get_parser(log)
         except Exception as e:  # noqa
             log(f'✗ PSD export not available: {e}')
             lm = None
@@ -323,7 +324,7 @@ def process_folder(src, dst, same_crop=True, trim=True, pad=40, scale=1.0, psd=F
             t = time.time()
             try:
                 info = face_layers.make_psd(target, os.path.splitext(target)[0] + '.psd', lm,
-                                            log=lambda s: None, sam=sam)
+                                            log=lambda s: None, sam=sam, parser=parser)
                 log(f'✓ {os.path.basename(target)} – {info} ({time.time() - t:.0f}s)')
             except MemoryError:
                 log(f'✗ {os.path.basename(target)} – PSD: not enough memory')
