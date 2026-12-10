@@ -4,14 +4,17 @@ Layers (bottom to top):
   Original (hidden)   the untouched image, for reference / manual touch-ups
   Character           the character with a blank face (eyes, brows and mouth painted over with skin)
   Mouth, Eye L/R, Brow L/R
-                      each facial part on its own layer with soft, clean edges, so it can be moved,
-                      scaled or swapped for the same part of another expression
+                      each facial part on its own layer, cut out by a layer mask with soft, clean
+                      edges, so it can be moved, scaled or swapped for the same part of another
+                      expression - and fixed with a brush on the mask where the cut is not right
 
 How it works:
 1. MediaPipe face landmarks give the rough position of eyes, brows and mouth.
 2. A smooth skin colour field is estimated from the face around them.
 3. Each part is cut out where the image clearly differs from the skin (outlines are closed and
    filled, so eye whites and lips are included); edge pixels are unmixed from the skin colour.
+   If available, Segment Anything 2 double-checks each part: only what it agrees on is kept
+   (this cuts off hair tips and skin bits caught by the colour analysis).
 4. The parts are painted over on the Character layer by filling them in from the surrounding skin.
 """
 import os
@@ -47,6 +50,8 @@ ORDER = ['Mouth', 'Eye R', 'Eye L', 'Brow R', 'Brow L']
 SKIN_SPOTS = [50, 280, 101, 330, 205, 425, 117, 346, 151, 6, 199, 175]
 SKIN_HUE = 0.15  # max. chromaticity distance to the cheek colour that still counts as skin
 
+EYE_INTO_BROW = True
+SAM_PARTS = ('Mouth', 'Brow R', 'Brow L')   # eyes: see the eye step in split_face
 LO, HI = 16, 42   # difference to skin: <=LO is skin, >=HI is surely part of a feature
 
 _landmarker = None
@@ -68,6 +73,95 @@ def get_landmarker(log=print):
             min_face_detection_confidence=0.3, min_face_presence_confidence=0.3)
         _landmarker = vision.FaceLandmarker.create_from_options(opts)
     return _landmarker
+
+
+SAM_MODEL = 'facebook/sam2.1-hiera-large'
+_sam = None
+
+
+def get_sam(log=print):
+    """Loads Segment Anything 2 (downloaded once on first use, approx. 900 MB).
+    Returns None if it is not available (then the parts are found without it)."""
+    global _sam
+    if _sam is None:
+        try:
+            # no progress bars / warnings: the app runs without a console
+            os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+            os.environ.setdefault('TRANSFORMERS_NO_ADVISORY_WARNINGS', '1')
+            import torch
+            import transformers
+            from transformers import Sam2Model, Sam2Processor
+            transformers.logging.set_verbosity_error()
+            transformers.logging.disable_progress_bar()
+            log('Loading Segment Anything (approx. 900 MB download on the very first run) …')
+            _sam = (Sam2Processor.from_pretrained(SAM_MODEL),
+                    Sam2Model.from_pretrained(SAM_MODEL).eval(), torch)
+        except Exception as e:  # noqa
+            log(f'Segment Anything not available ({e}) - continuing without it')
+            _sam = False
+    return _sam or None
+
+
+def _spread_points(mask, k, rng):
+    """k points spread over a mask (farthest-point sampling), as [x, y]."""
+    ys, xs = np.nonzero(mask)
+    if len(ys) == 0:
+        return []
+    sel = rng.choice(len(xs), min(4000, len(xs)), replace=False)
+    X = np.stack([xs[sel], ys[sel]], 1).astype(float)
+    pts = [X[len(X) // 2]]
+    d = np.full(len(X), np.inf)
+    for _ in range(k - 1):
+        d = np.minimum(d, ((X - pts[-1]) ** 2).sum(1))
+        pts.append(X[np.argmax(d)])
+    return [[float(x), float(y)] for x, y in pts]
+
+
+def _sam_mask(sam, I, solid, extra_pos=(), extra_neg=()):
+    """Asks Segment Anything which area the part covers, prompted with points on the thick body of
+    the part found so far ('this') and on the skin around it ('not this'). Returns a bool mask in
+    the coordinates of I, or None."""
+    proc, model, torch = sam
+    ys, xs = np.nonzero(solid)
+    bx0, bx1, by0, by1 = xs.min(), xs.max(), ys.min(), ys.max()
+    m = max(bx1 - bx0, by1 - by0)
+    cx0, cy0 = int(max(0, bx0 - 0.4 * m)), int(max(0, by0 - 0.4 * m))
+    cx1, cy1 = int(min(I.shape[1], bx1 + 0.4 * m)), int(min(I.shape[0], by1 + 0.4 * m))
+    sc = solid[cy0:cy1, cx0:cx1]
+    # 'this' only on the thick body (a thin hair strand caught in the part must not be prompted)
+    edt = ndimage.distance_transform_edt(sc)
+    body = edt >= 0.5 * np.percentile(edt[sc], 95)
+    ring = (ndimage.binary_dilation(sc, iterations=max(2, int(0.12 * m)))
+            & ~ndimage.binary_dilation(sc, iterations=max(1, int(0.06 * m))))
+    rng = np.random.default_rng(0)
+    pos, neg = _spread_points(body, 6, rng), _spread_points(ring, 6, rng)
+    # points from the face model (lip middles, iris), and the neighbouring parts as 'not this'
+    inside = lambda q: cx0 <= q[0] < cx1 and cy0 <= q[1] < cy1
+    pos += [[float(q[0] - cx0), float(q[1] - cy0)] for q in extra_pos if inside(q)]
+    neg += [[float(q[0] - cx0), float(q[1] - cy0)] for q in extra_neg if inside(q)]
+    if not pos:
+        return None
+    crop = Image.fromarray(I[cy0:cy1, cx0:cx1].round().clip(0, 255).astype(np.uint8))
+    box = [[[bx0 - cx0 - 0.08 * m, by0 - cy0 - 0.08 * m, bx1 - cx0 + 0.08 * m, by1 - cy0 + 0.08 * m]]]
+    inp = proc(images=crop, input_boxes=box, input_points=[[pos + neg]],
+               input_labels=[[[1] * len(pos) + [0] * len(neg)]], return_tensors='pt')
+    with torch.no_grad():
+        out = model(**inp, multimask_output=False)
+    # raw scores, smoothed before thresholding (SAM's mask grid is coarse: thresholding the
+    # upscaled scores directly gives speckled edges)
+    logits = proc.post_process_masks(out.pred_masks, inp['original_sizes'], binarize=False)[0][0].numpy()
+    sig = max(1.0, max(crop.size) / 256)
+    masks = np.stack([ndimage.gaussian_filter(l, sig) > 0 for l in logits])
+    scores = out.iou_scores[0, 0].numpy()
+    # of SAM's candidates, take the one that holds the fewest 'not this' and most 'this' points
+
+    def hits(mk, pts):
+        return sum(mk[min(mk.shape[0] - 1, int(y)), min(mk.shape[1] - 1, int(x))] for x, y in pts)
+    best = max(range(len(masks)), key=lambda i: (-hits(masks[i], neg), hits(masks[i], pos), scores[i]))
+    mk = masks[best]
+    full = np.zeros(I.shape[:2], bool)
+    full[cy0:cy1, cx0:cx1] = mk
+    return full
 
 
 # ---------------------------------------------------------------- landmarks
@@ -247,10 +341,58 @@ def _part_alpha(I, S, solid, strong, reg, F):
     return a, C
 
 
-def split_face(rgba, lm, log=print):
+def _sam_cleanup(sam, I, solid, n, F, reg, core, extra_pos, extra_neg, log):
+    """Segment Anything double-checks a part: everything outside its area is cut off (hair tips,
+    brows caught by an eye, skin bits); for mouth and eyes, areas inside its outline that the
+    colour analysis missed are added (pale lips, shaded eye whites). The exact edge still comes
+    from the colour analysis. If SAM clearly disagrees, the part is kept as it was."""
+    try:
+        sm = _sam_mask(sam, I, solid, extra_pos, extra_neg)
+    except Exception as e:  # noqa
+        log(f'  {n}: Segment Anything failed ({e})')
+        return solid
+    if sm is None:
+        return solid
+    sm = ndimage.binary_fill_holes(ndimage.binary_closing(sm, iterations=2)) & reg
+    # some slack around SAM's outline: its edges are coarse, and lashes are fine strokes
+    reach = ndimage.binary_dilation(sm, structure=_disk(F * (0.015 if n.startswith('Eye') else 0.006)))
+    covered = (solid & reach).sum() / max(1, solid.sum())
+    # (an eye that caught a touching brow is mostly not covered - but SAM then still sits on the
+    # landmark eye: trust it if it does)
+    on_core = (core & sm).sum() / max(1, core.sum())
+    if not (covered >= 0.6 or (n.startswith('Eye') and on_core >= 0.6)) \
+            or sm.sum() > 8 * solid.sum() + (F * 0.05) ** 2:
+        log(f'  {n}: Segment Anything disagrees - not used')
+        return solid
+    # outside SAM's area only fine strokes (lashes) are kept, not pieces of a neighbouring brow
+    extra = solid & reach & ~sm
+    if n.startswith('Eye'):
+        # ... for eyes only short strokes that touch SAM's area (single lashes), not a brow
+        edt = ndimage.distance_transform_edt(solid)
+        fine = ndimage.grey_dilation(edt, footprint=_disk(max(2, F * 0.006))) <= max(1.5, F * 0.004)
+        extra &= fine
+        lab, k = ndimage.label(extra, structure=np.ones((3, 3)))
+        if k:
+            idx = np.arange(1, k + 1)
+            touch = ndimage.maximum(ndimage.binary_dilation(sm, iterations=2), lab, idx) > 0
+            short = ndimage.sum(extra, lab, idx) <= (F * 0.03) ** 2
+            extra = np.isin(lab, idx[touch & short])
+    keep = (solid & sm) | extra
+    if not n.startswith('Brow'):
+        keep |= sm
+    # crumbs left over where a cut went through
+    lab, k = ndimage.label(keep, structure=np.ones((3, 3)))
+    if k:
+        size = ndimage.sum(keep, lab, np.arange(1, k + 1))
+        keep = np.isin(lab, np.nonzero(size >= 6)[0] + 1)
+    return keep if keep.any() else solid
+
+
+def split_face(rgba, lm, log=print, sam=None):
     """Splits an RGBA image into a blank-face character and facial part layers.
 
-    Returns (character RGBA, [(name, RGBA crop, left, top), ...]) or None if no face was found.
+    Returns (character RGBA, [(name, RGB crop, mask L, left, top), ...]) or None if no face was found.
+    sam: Segment Anything (get_sam()) to clean up the parts, or None.
     """
     rgba = rgba.convert('RGBA')
     full = np.asarray(rgba, np.float32)
@@ -303,9 +445,17 @@ def split_face(rgba, lm, log=print):
     # eyes are cut out first and claim what they take; towards the brows they may reach past the
     # split line (drawn eyes are often much bigger than the landmark model's)
     brow_idx = [i for i, n in enumerate(names) if n.startswith('Brow')]
+    eye_ext = {}
     for i, n in enumerate(names):
-        if n.startswith('Eye'):
-            regions[n] |= (dists[i] <= REACH[n] * F) & np.isin(owner, brow_idx) & (A > 0.5)
+        if n.startswith('Eye') and EYE_INTO_BROW:
+            eye_ext[n] = (dists[i] <= REACH[n] * F) & np.isin(owner, brow_idx) & (A > 0.5) & ~regions[n]
+            regions[n] |= eye_ext[n]
+    # ... and brows may look into the eye's area too (lowered, frowning brows): they only get
+    # what the eye did not take, since the eyes are cut out first
+    for i, n in enumerate(names):
+        if n.startswith('Brow'):
+            j = names.index('Eye ' + n[-1])
+            regions[n] |= (dists[i] <= REACH[n] * F) & (owner == j) & (A > 0.5)
     any_region = np.any([regions[n] for n in names], 0)
     del dists, owner, split
 
@@ -453,13 +603,54 @@ def split_face(rgba, lm, log=print):
         if not solid.any():
             log(f'  {n}: nothing found')
             continue
+        if sam is not None and n.startswith('Eye'):
+            # eyes: SAM only adds eye white the search region cut off (big drawn eyes); it never
+            # adds dark strokes, so a touching brow cannot come in this way
+            own = P[PARTS[n]].mean(0)
+            bp = P[PARTS['Brow ' + n[-1]]]
+            neg = [q + 0.3 * (bp.mean(0) - own) for q in bp[::2]]
+            iris = [min((P[468], P[473]), key=lambda q: np.hypot(*(q - own)))] if len(P) > 473 else []
+            try:
+                sm = _sam_mask(sam, I, solid, iris, neg)
+            except Exception as e:  # noqa
+                log(f'  {n}: Segment Anything failed ({e})')
+                sm = None
+            if sm is not None:
+                sat = (I.max(-1) - I.min(-1)) / np.maximum(I.max(-1), 1)
+                near_eye = (ndimage.distance_transform_edt(~cores[n]) <= REACH[n] * F) & ~claimed
+                white = ndimage.binary_fill_holes(sm) & near_eye & ~darker & (sat < 0.22) & ~skin
+                if white.sum() < solid.sum():          # sanity: not more than the eye itself
+                    solid = solid | white
+                # in the brow's area, keep only what SAM sees as part of the eye
+                if n in eye_ext and sm.sum() >= 0.5 * solid.sum():
+                    near_sm = ndimage.binary_dilation(sm, iterations=max(2, int(F * 0.01)))
+                    solid = solid & ~(eye_ext[n] & ~near_sm)
+        if sam is not None and n in SAM_PARTS:
+            own = P[PARTS[n]].mean(0)
+            others = [P[PARTS[o]].mean(0) for o in PARTS if o != n]
+            if n.startswith('Eye'):
+                # the brow above (drawn brows sit higher than the landmark brows)
+                bp = P[PARTS['Brow ' + n[-1]]]
+                up = bp.mean(0) - own
+                others += [q + 0.3 * up for q in bp[::2]]
+            extra = []
+            if n == 'Mouth':
+                extra = [(P[0] + P[13]) / 2, (P[14] + P[17]) / 2]      # upper and lower lip
+            elif n.startswith('Eye') and len(P) > 473:
+                extra = [min((P[468], P[473]), key=lambda q: np.hypot(*(q - own)))]  # iris
+            solid = _sam_cleanup(sam, I, solid, n, F, regions[n] & ~claimed | solid, cores[n], extra, others, log)
         a, C = _part_alpha(I, S, solid, strong, reg, F)
         total = np.maximum(total, a)
         claimed |= ndimage.binary_dilation(a > 0, iterations=2)
+        # the layer holds the image around the part too (hidden by the layer mask), so a part can
+        # be extended by painting the mask white - e.g. a lash that was missed
         ys, xs = np.nonzero(a > 0)
-        by0, by1, bx0, bx1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
-        layer = np.dstack([C, a * 255])[by0:by1, bx0:bx1]
-        parts.append((n, Image.fromarray(layer.round().clip(0, 255).astype(np.uint8), 'RGBA'),
+        pad = int(F * 0.04)
+        by0, by1 = max(0, ys.min() - pad), min(shape[0], ys.max() + 1 + pad)
+        bx0, bx1 = max(0, xs.min() - pad), min(shape[1], xs.max() + 1 + pad)
+        rgb = np.where((a > 0)[..., None], C, I)[by0:by1, bx0:bx1]
+        parts.append((n, Image.fromarray(rgb.round().clip(0, 255).astype(np.uint8), 'RGB'),
+                      Image.fromarray((a[by0:by1, bx0:bx1] * 255).round().astype(np.uint8), 'L'),
                       int(x0 + bx0), int(y0 + by0)))
 
     if not parts:
@@ -489,18 +680,20 @@ def save_psd(path, original, character, parts):
     original = original.convert('RGBA')
     psd = PSDImage.new('RGBA', original.size)
     # hidden reference: the untouched face (only the face area, keeps the file small)
-    x0 = min(p[2] for p in parts)
-    y0 = min(p[3] for p in parts)
-    x1 = max(p[2] + p[1].width for p in parts)
-    y1 = max(p[3] + p[1].height for p in parts)
+    x0 = min(p[3] for p in parts)
+    y0 = min(p[4] for p in parts)
+    x1 = max(p[3] + p[1].width for p in parts)
+    y1 = max(p[4] + p[1].height for p in parts)
     m = int(max(x1 - x0, y1 - y0) * 0.3)
     box = (max(0, x0 - m), max(0, y0 - m), min(original.width, x1 + m), min(original.height, y1 + m))
     orig = PixelLayer.frompil(original.crop(box), psd, 'Original face', box[1], box[0])
     orig.visible = False
     psd.append(orig)
     psd.append(PixelLayer.frompil(character, psd, 'Character', 0, 0))
-    for name, img, left, top in parts:
-        psd.append(PixelLayer.frompil(img, psd, name, top, left))
+    for name, img, mask, left, top in parts:
+        layer = PixelLayer.frompil(img.convert('RGBA'), psd, name, top, left)
+        layer.create_mask(mask)          # the cut-out is a layer mask: fix it with a brush
+        psd.append(layer)
     # merged image (what simple viewers and thumbnails show) = the original look, compressed
     rec = psd._record
     rec.image_data.compression = Compression.RLE
@@ -508,12 +701,12 @@ def save_psd(path, original, character, parts):
     psd.save(path)
 
 
-def make_psd(png_path, psd_path, lm, log=print):
+def make_psd(png_path, psd_path, lm, log=print, sam=None):
     """Reads a transparent PNG and writes the layered PSD next to it. Returns an info text."""
     im = Image.open(png_path)
     im.load()
     im = im.convert('RGBA')
-    res = split_face(im, lm, log)
+    res = split_face(im, lm, log, sam)
     if res is None:
         return 'no face found – no PSD'
     character, parts = res
@@ -528,4 +721,4 @@ if __name__ == '__main__':
         sys.exit(1)
     src = sys.argv[1]
     dst = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(src)[0] + '.psd'
-    print(make_psd(src, dst, get_landmarker()))
+    print(make_psd(src, dst, get_landmarker(), sam=get_sam()))

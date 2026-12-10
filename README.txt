@@ -34,14 +34,23 @@ With "Also save a layered PSD" ticked, every PNG also gets a .psd next to it
    Original face (hidden)   the untouched face, as a reference for touch-ups
    Character                the character with a blank face (eyes, brows, mouth painted over)
    Mouth, Eye R, Eye L, Brow R, Brow L
-                            each facial part on its own transparent layer, at its original
-                            position - move, scale or swap them with the same part of another
-                            expression (R/L = the character's right/left)
-The face is found automatically (face model, approx. 4 MB, downloaded once on first use to
-%USERPROFILE%\.transparentize). Works best when the face is clearly visible; with hats, hair
-strands across the eyes or strongly stylised faces some parts may need a quick touch-up
-(the hidden "Original face" layer helps). If no face is found, only the PNG is saved.
-After updating the app, the first start installs the new packages once (a few minutes).
+                            each facial part on its own layer, at its original position - move,
+                            scale or swap them with the same part of another expression
+                            (R/L = the character's right/left)
+Each part is cut out by a LAYER MASK. If a cut is not right, fix it with a brush on the mask:
+paint white to bring back something that was missed (e.g. a lash), black to remove something
+that does not belong (e.g. a hair tip). The layer holds the picture around the part, so painting
+white shows the original drawing. Remember that the Character layer underneath has the part
+painted over - when you extend a part a lot, touch up the skin there too.
+
+The face is found automatically (face model, approx. 4 MB, downloaded once to
+%USERPROFILE%\.transparentize). Segment Anything 2 (by Meta) then double-checks every part and
+cuts off hair tips and skin bits (model approx. 900 MB, downloaded once on the first PSD run to
+%USERPROFILE%\.cache\huggingface; it adds roughly half a minute per image). Works best when the
+face is clearly visible; with hats, hair strands across the eyes or strongly stylised faces some
+parts may need a quick touch-up on the mask. If no face is found, only the PNG is saved.
+After updating the app, the first start installs the new packages once (a few minutes; the
+Segment Anything packages are approx. 1 GB).
 
 What it is for
 --------------
@@ -61,4 +70,5 @@ Troubleshooting
 - "Python was not found": install Python and tick "Add python.exe to PATH".
 - Redo the setup: delete the folder %LOCALAPPDATA%\Transparentize\venv, then run Start.bat again.
 - Log for troubleshooting: %LOCALAPPDATA%\Transparentize\transparentize.log
-- Very large images need a lot of memory (a 6K image needs approx. 4–6 GB).
+- Very large images need a lot of memory (a 6K image needs approx. 4–6 GB for the cutout;
+  making the PSD with Segment Anything took approx. 3 GB on a 2300 x 6600 image).
