@@ -1,0 +1,6 @@
+rembg[cpu]>=2.0.60
+scipy>=1.11
+numpy>=1.26
+pillow>=10.0
+mediapipe>=0.10.30
+psd-tools>=1.10
