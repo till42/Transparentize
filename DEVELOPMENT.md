@@ -24,9 +24,10 @@ The project is shared via a public GitHub repo (`till42/Transparentize`, no lice
 | File | Role |
 | --- | --- |
 | `Start.bat` | Creates a venv in `%LOCALAPPDATA%\Transparentize\venv`, installs `requirements.txt` when it changes, and starts the GUI |
-| `Transparentize.pyw` | tkinter GUI (folder in, folder out, options, a "Layered PSD" checkbox, a log) |
+| `Transparentize.pyw` | tkinter GUI (folder in, folder out, options, a "Layered PSD" checkbox, scoring buttons, a log) |
 | `transparentize_core.py` | Background removal (`cut_out`) and the batch driver (`process_folder`) |
 | `face_layers.py` | Face splitting and PSD writing (`split_face`, `save_psd`, `make_psd`); also runs as a CLI: `python face_layers.py in.png [out.psd]` |
+| `score.py` | Scores the face split against hand-corrected reference PSDs (see *Test setup and scoring*) |
 | `README.txt` | User documentation |
 
 Outputs go into a `Transparent/` subfolder next to the input images. Each run overwrites them.
@@ -110,8 +111,8 @@ scales with it.
 
 - Uses psd-tools 1.27: `PixelLayer.frompil` and `layer.create_mask`.
 - The merged composite is RLE-compressed. A file is about 50 MB at 2349×6605.
-- Verified with psd-tools. An earlier version without masks was verified in Affinity; the masked
-  version was **not** opened in Affinity yet.
+- Verified with psd-tools, and the masked version opens fine in Affinity (checked by the user on
+  2026-12-10).
 
 ## Models (downloaded on first use)
 
@@ -145,17 +146,75 @@ scales with it.
 
 Peak memory for the face split with SAM was measured at ~3 GB on a 2349×6605 image.
 
-## Test setup (not in the repo)
+## Test setup and scoring
 
-These files live in a session scratchpad and may be gone:
-- **Test images:** six Gretel expressions (`Angry`, `Aroused`, `Happy`, `Sad`, `Shy`,
-  `Surprised`), already cut out, plus `Rosina`, a different character with a hat, white hair and
-  dark lips.
-- **Comparison sheet script:** blank face, all layers together on magenta, and each layer. It also
-  prints the pixel difference between the composite and the original, which must be 0.
+`score.py` scores the face split against references that show the right answer, so a change can
+be checked on all test faces at once and nothing gets worse unnoticed.
 
-To recreate this: run `split_face` on transparent PNGs, composite the layers with mask × alpha
-over `Character`, and compare against the input.
+**Test folder:** `2D Art/Transparentize Tests/`, next to the repo (on Google Drive, not in the
+public repo). A test face is `<name>.png` (the input) plus `<name>.ref.psd` (the answer). Only
+faces with a reference are scored.
+
+**References from Dom's Unity PSDs (current test set).** Dom cut the expressions by hand for the
+game: `D:\Projects\Gingerbread Whorehouse\Gingerbread House\Assets\Scene Assets\Shared\Characters\2D\Gretel`.
+- Each PSD holds one pose: a `Pose` layer or group with a blank face, and groups `Mouth`, `Eyes`,
+  `Brows` with one layer per variant (`Eyes Angry`, `Brows Up`, ...). Both eyes are on one layer,
+  and so are both brows. `<psd name> Moods.asset` says which variants make up an expression, e.g.
+  Surprised = Brows Up + Eyes Surprised + Mouth Surprised.
+- They are **not** the same drawings as the 6K dialog faces (the head was redrawn for each outfit),
+  so they can't be laid over those.
+- Instead, `score.py --import <psd>` (GUI: *Add test faces from a layered PSD*) puts the pose and
+  one expression's layers together into a test image and keeps those layers as the exact answer.
+- Imported so far: `Gretel Stand Back Shirt` (8 expressions) and `Gretel Kneel Side Undies` (7),
+  15 test faces. Their faces are smaller (about 300 px) than the 6K dialog art.
+- They are scored as `Eyes`, `Brows` and `Mouth` (the tool's left and right parts are joined). The
+  exact cut-outs are grown by 5 px, because the tool's masks cover the part plus a few pixels.
+- Dom's layers also hold some skin around the parts: eyelid shading on `Eyes`, frown wrinkles on
+  `Brows`. That's part of the target.
+
+**References corrected by hand** also work: `python score.py --drafts` writes `<name>.draft.psd`
+for faces without a reference. Correct its layer masks in Affinity and export it as
+`<name>.ref.psd`. The six 6K Gretel expressions and Rosina are in the folder without references.
+
+**Running it:** in the GUI, the *Testing (face layers)* section has **Score**, **Score and save as
+baseline**, **Add test faces from a layered PSD** and **Open test folder**. They run `score.py` in
+its own process (Cancel stops it) and show its report in the log. From the command line, use the
+venv's Python (`%LOCALAPPDATA%\Transparentize\venv\Scripts\python.exe`):
+- `python score.py`: all faces with a reference. `--only <names>` for some faces; `--no-sam` and
+  `--no-parser` to switch models off.
+- `python score.py --baseline` saves the run as `baseline.json`. Later runs print the change
+  against it in brackets.
+
+**What it measures,** per part, in % of the reference area:
+- `missed`: reference pixels more than `--tol` px (default 3) outside the tool's mask
+- `extra`: tool pixels more than `--tol` px outside the reference
+- `error` = missed + extra (0 is perfect)
+- the tolerance ignores small differences along the edge
+- it also checks that `Character` plus the layers reproduce the original exactly (max pixel
+  difference 0) and warns if not.
+
+**`<name>.diff.png`** shows the differences on the face: green = agreed, red = missed, blue =
+extra; pale colours are within the tolerance.
+
+**Baseline (2026-12-10):** mean error 15.6 % over 45 parts (15 faces × Eyes, Brows, Mouth).
+- The worst parts are brows in frowning or raised expressions (Stand Back Angry 59 %, Kneel
+  Surprised 67 %). There the tool misses the frown wrinkles and gives part of the brow to the eyes.
+- The other large misses are the soft colour around the parts that Dom cuts too: eyeshadow and
+  lids (Kneel Aroused eyes 34 %) and colour around the lips (Kneel Aroused mouth 46 %). The tool
+  only takes the strokes. When expressions are swapped, that colour must go with the part.
+- Errors are almost all `missed`; the tool rarely takes too much.
+
+**Rule:** a change goes in only if the mean error goes down and no face gets clearly worse. The
+blank face isn't scored; check it by eye.
+
+## Goal: one PSD per pose with all expressions
+
+The user's target is Dom's format (see above): **one PSD per pose**, with one blank face (`Pose`)
+and groups `Mouth`, `Eyes`, `Brows` holding a variant layer per expression, named
+`<group> <expression>`. Unity's PSD importer and sprite library swap the variants. Today the tool
+writes one PSD per expression image, with separate left/right layers and layer masks. Still to
+work out: one blank face for all expressions, both sides on one layer, and whether Unity needs
+cut-out pixels instead of layer masks (Dom's variant layers have no masks).
 
 ## Known problems (open)
 
@@ -181,7 +240,6 @@ especially where they overlap hair or fade out.
    so the layers always fully cover the repaint.
 7. **Low-resolution / cel-shaded art:** brows catch hair strands and the mouth comes out in pieces
    (tested once, earlier).
-8. **Masked PSD not verified in Affinity yet.**
 
 ## Approaches tried and their outcome
 

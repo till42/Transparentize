@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -24,6 +25,7 @@ if sys.stdout is None or sys.stderr is None:
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
 
+TEST_DIR = os.path.join(os.path.dirname(APP_DIR), 'Transparentize Tests')   # see score.py
 SIZES = {'100 % (original)': 1.0, '75 %': 0.75, '50 %': 0.5, '25 %': 0.25}
 
 
@@ -48,10 +50,11 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f'{APP_NAME} – transparent backgrounds')
-        self.geometry('760x560')
+        self.geometry('760x640')
         self.minsize(560, 420)
         self.q = queue.Queue()
         self.worker = None
+        self.proc = None          # the score.py process while scoring
         self.cancel_flag = threading.Event()
         s = load_settings()
 
@@ -92,6 +95,16 @@ class App(tk.Tk):
         ttk.Checkbutton(opts, text='Also save a layered PSD: eyes, brows and mouth on their own layers, '
                                    'face underneath filled in', variable=self.psd).grid(
             row=3, column=0, columnspan=3, sticky='w', padx=8, pady=3)
+
+        tests = ttk.LabelFrame(frm, text='Testing (face layers)')
+        tests.grid(row=8, column=0, columnspan=3, sticky='ew', padx=10, pady=(2, 8))
+        self.score_btn = ttk.Button(tests, text='Score', command=lambda: self.score(False))
+        self.score_btn.pack(side='left', padx=8, pady=6)
+        self.base_btn = ttk.Button(tests, text='Score and save as baseline', command=lambda: self.score(True))
+        self.base_btn.pack(side='left', pady=6)
+        self.import_btn = ttk.Button(tests, text='Add test faces from a layered PSD …', command=self.import_refs)
+        self.import_btn.pack(side='left', padx=8, pady=6)
+        ttk.Button(tests, text='Open test folder', command=self.open_tests).pack(side='right', padx=8, pady=6)
 
         btns = ttk.Frame(frm)
         btns.grid(row=4, column=0, columnspan=3, sticky='ew', padx=10, pady=4)
@@ -156,8 +169,15 @@ class App(tk.Tk):
         else:
             messagebox.showinfo(APP_NAME, 'The output folder does not exist yet.')
 
+    def open_tests(self):
+        if os.path.isdir(TEST_DIR):
+            os.startfile(TEST_DIR) if sys.platform == 'win32' else subprocess.Popen(['xdg-open', TEST_DIR])
+        else:
+            messagebox.showinfo(APP_NAME, f'The test folder does not exist:\n{TEST_DIR}')
+
     def set_running(self, running):
-        self.start_btn.configure(state='disabled' if running else 'normal')
+        for b in (self.start_btn, self.score_btn, self.base_btn, self.import_btn):
+            b.configure(state='disabled' if running else 'normal')
         self.cancel_btn.configure(state='normal' if running else 'disabled')
 
     # ---------- processing ----------
@@ -199,7 +219,84 @@ class App(tk.Tk):
 
     def cancel(self):
         self.cancel_flag.set()
-        self.status.configure(text='Cancelling after the current image …')
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.status.configure(text='Cancelled.')
+        else:
+            self.status.configure(text='Cancelling after the current image …')
+
+    # ---------- scoring (runs score.py in its own process) ----------
+    def score(self, baseline):
+        if not os.path.isdir(TEST_DIR):
+            messagebox.showwarning(APP_NAME, f'The test folder does not exist:\n{TEST_DIR}')
+            return
+        names = [f for f in os.listdir(TEST_DIR) if f.lower().endswith('.png') and not f.endswith('.diff.png')
+                 and os.path.exists(os.path.join(TEST_DIR, f[:-4] + '.ref.psd'))]
+        if not names:
+            messagebox.showwarning(APP_NAME, f'No test faces with a reference (<name>.ref.psd) in\n{TEST_DIR}')
+            return
+        if baseline and os.path.exists(os.path.join(TEST_DIR, 'baseline.json')):
+            if not messagebox.askyesno(APP_NAME, 'Replace the saved baseline with the result of this run?'):
+                return
+        self.cancel_flag.clear()
+        self.set_running(True)
+        self.bar['maximum'] = len(names)
+        self.bar['value'] = 0
+        self.status.configure(text=f'Scoring {len(names)} faces (about {len(names) * 50 // 60 + 1} min) …')
+        self.log(f'\n— Scoring the test faces in {TEST_DIR}' + (' and saving a new baseline' if baseline else ''))
+        self.worker = threading.Thread(target=self.run_score, args=(['--baseline'] if baseline else [], len(names)),
+                                       daemon=True)
+        self.worker.start()
+
+    def import_refs(self):
+        files = filedialog.askopenfilenames(title='Choose layered PSDs (Pose + Mouth / Eyes / Brows groups)',
+                                            filetypes=[('Photoshop files', '*.psd')])
+        if not files:
+            return
+        self.cancel_flag.clear()
+        self.set_running(True)
+        self.status.configure(text='Adding test faces …')
+        self.log('\n— Adding test faces from: ' + ', '.join(os.path.basename(f) for f in files))
+        self.worker = threading.Thread(target=self.run_score, args=(['--import'] + list(files), 0), daemon=True)
+        self.worker.start()
+
+    def run_score(self, extra, n):
+        exe = sys.executable
+        console = os.path.join(os.path.dirname(exe), 'python.exe')     # pythonw.exe -> python.exe
+        if os.path.basename(exe).lower() == 'pythonw.exe' and os.path.exists(console):
+            exe = console
+        cmd = [exe, '-u', os.path.join(APP_DIR, 'score.py'), TEST_DIR] + extra
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        try:
+            self.proc = subprocess.Popen(cmd, cwd=APP_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, env=env, encoding='utf-8', errors='replace',
+                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            done = 0
+            for line in self.proc.stdout:
+                line = line.rstrip()
+                # skip library chatter (MediaPipe / TensorFlow Lite logging, Python warnings)
+                if (re.match(r'[IWEF]\d{4} |INFO:|WARNING: (All log|Logging before)|=== Source|\./third_party', line)
+                        or 'Warning' in line):
+                    continue
+                if line.startswith('Face ') and ' of ' in line:
+                    self.q.put(('progress', (done, n, 'Scoring face')))
+                    done += 1
+                self.q.put(('log', line))
+            code = self.proc.wait()
+            if code != 0 and not self.cancel_flag.is_set():
+                self.q.put(('log', f'score.py stopped with exit code {code}'))
+            elif code == 0 and n:
+                self.q.put(('progress', (n, n, 'Scoring face')))
+                self.q.put(('log', 'Open the test folder to see <name>.diff.png: green = agreed, '
+                                   'red = missed, blue = extra.'))
+        except Exception as e:  # noqa
+            self.q.put(('log', f'Error: {e}'))
+        finally:
+            self.proc = None
+            self.q.put(('done', None))
 
     def poll(self):
         try:
@@ -208,10 +305,11 @@ class App(tk.Tk):
                 if kind == 'log':
                     self.log(val)
                 elif kind == 'progress':
-                    i, n = val
+                    i, n = val[:2]
+                    what = val[2] if len(val) > 2 else 'Image'
                     self.bar['maximum'] = n
                     self.bar['value'] = i
-                    self.status.configure(text=f'Image {min(i + 1, n)} of {n} …' if i < n else 'Done.')
+                    self.status.configure(text=f'{what} {min(i + 1, n)} of {n} …' if i < n else 'Done.')
                 elif kind == 'done':
                     self.set_running(False)
                     if not self.cancel_flag.is_set():
@@ -224,6 +322,8 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             if not messagebox.askyesno(APP_NAME, 'Processing is still running. Quit anyway?'):
                 return
+            if self.proc is not None:
+                self.proc.kill()
         self.destroy()
 
 
