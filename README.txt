@@ -40,8 +40,10 @@ With "Also save a layered PSD" ticked, every PNG also gets a .psd next to it
 Each part is cut out by a LAYER MASK. If a cut is not right, fix it with a brush on the mask:
 paint white to bring back something that was missed (e.g. a lash), black to remove something
 that does not belong (e.g. a hair tip). The layer holds the picture around the part, so painting
-white shows the original drawing. Remember that the Character layer underneath has the part
-painted over - when you extend a part a lot, touch up the skin there too.
+white shows the original drawing. The mask always covers the whole painted-over area of the
+Character layer (plus a thin rim of skin), so with all layers visible the picture looks exactly
+like the original. If you paint the mask black near the part's edge, the painted-over skin
+underneath shows - touch up the Character layer there too.
 
 The face is found automatically (face model, approx. 4 MB, downloaded once to
 %USERPROFILE%\.transparentize). Segment Anything 2 (by Meta) then double-checks every part and

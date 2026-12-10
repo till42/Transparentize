@@ -277,6 +277,25 @@ def skin_field(I, sample, F):
                       for c in range(3)]).astype(np.float32)
 
 
+def _inpaint(I, hole, F, smooth):
+    """Fills the hole: near its edge by continuing what is around it (Navier-Stokes inpainting:
+    outlines, shading), deeper inside with the smooth fill (inpainting smears over large areas)."""
+    import cv2
+    out = smooth.copy()
+    ys, xs = np.nonzero(hole)
+    if not len(ys):
+        return out
+    mg = int(F * 0.03) + 8
+    y0, y1 = max(0, ys.min() - mg), min(I.shape[0], ys.max() + 1 + mg)
+    x0, x1 = max(0, xs.min() - mg), min(I.shape[1], xs.max() + 1 + mg)
+    crop = np.ascontiguousarray(I[y0:y1, x0:x1].round().clip(0, 255).astype(np.uint8))
+    h = hole[y0:y1, x0:x1]
+    f = cv2.inpaint(crop, h.astype(np.uint8) * 255, max(3, int(F * 0.008)), cv2.INPAINT_NS).astype(np.float32)
+    depth = np.clip(ndimage.distance_transform_edt(h) / max(3.0, F * 0.02), 0, 1)[..., None]
+    out[y0:y1, x0:x1] = f * (1 - depth) + smooth[y0:y1, x0:x1] * depth
+    return out
+
+
 def _diff(I, S):
     """Perceptual-ish difference between image and skin: brightness counts fully, hue a bit less
     (so blush and soft shading stay skin)."""
@@ -391,7 +410,7 @@ def _sam_cleanup(sam, I, solid, n, F, reg, core, extra_pos, extra_neg, log):
 def split_face(rgba, lm, log=print, sam=None):
     """Splits an RGBA image into a blank-face character and facial part layers.
 
-    Returns (character RGBA, [(name, RGB crop, mask L, left, top), ...]) or None if no face was found.
+    Returns (character RGBA, [(name, RGBA crop, mask L, left, top), ...]) or None if no face was found.
     sam: Segment Anything (get_sam()) to clean up the parts, or None.
     """
     rgba = rgba.convert('RGBA')
@@ -514,7 +533,7 @@ def split_face(rgba, lm, log=print, sam=None):
         return strong0 & m
 
     total = np.zeros(shape, np.float32)
-    parts = []
+    found = []
     small_hole = np.pi * (F * 0.008) ** 2
     claimed = np.zeros(shape, bool)
     for n in ['Eye R', 'Eye L', 'Mouth', 'Brow R', 'Brow L']:
@@ -625,6 +644,13 @@ def split_face(rgba, lm, log=print, sam=None):
                 if n in eye_ext and sm.sum() >= 0.5 * solid.sum():
                     near_sm = ndimage.binary_dilation(sm, iterations=max(2, int(F * 0.01)))
                     solid = solid & ~(eye_ext[n] & ~near_sm)
+        if n.startswith('Eye'):
+            # lashes: dark strokes connected to the eye, a short way out (also where they run
+            # towards the hair), but not into thick dark masses (the hair itself)
+            very_dark = I @ lum < S @ lum - 45
+            lash = strong & darker & ~hair_mass & (A > 0.5) & ~claimed & (~skin | very_dark)
+            lash &= ndimage.distance_transform_edt(~solid) <= F * 0.03
+            solid = ndimage.binary_propagation(solid, mask=lash | solid)
         if sam is not None and n in SAM_PARTS:
             own = P[PARTS[n]].mean(0)
             others = [P[PARTS[o]].mean(0) for o in PARTS if o != n]
@@ -642,31 +668,39 @@ def split_face(rgba, lm, log=print, sam=None):
         a, C = _part_alpha(I, S, solid, strong, reg, F)
         total = np.maximum(total, a)
         claimed |= ndimage.binary_dilation(a > 0, iterations=2)
-        # the layer holds the image around the part too (hidden by the layer mask), so a part can
-        # be extended by painting the mask white - e.g. a lash that was missed
-        ys, xs = np.nonzero(a > 0)
-        pad = int(F * 0.04)
-        by0, by1 = max(0, ys.min() - pad), min(shape[0], ys.max() + 1 + pad)
-        bx0, bx1 = max(0, xs.min() - pad), min(shape[1], xs.max() + 1 + pad)
-        rgb = np.where((a > 0)[..., None], C, I)[by0:by1, bx0:bx1]
-        parts.append((n, Image.fromarray(rgb.round().clip(0, 255).astype(np.uint8), 'RGB'),
-                      Image.fromarray((a[by0:by1, bx0:bx1] * 255).round().astype(np.uint8), 'L'),
-                      int(x0 + bx0), int(y0 + by0)))
+        found.append((n, a > 0.02))
 
-    if not parts:
+    if not found:
         return None
 
-    # blank face: paint the parts over (plus a pixel around them) with skin filled in from the
-    # skin right around them
+    # blank face: paint the parts over (plus a pixel around them), continuing what is right around
+    # them (skin shading, the face outline, hair the part overlaps), so the face keeps its shape
     part = total > 0.02
-    cover = ndimage.binary_dilation(part, iterations=max(1, int(F * 0.002)))
+    grow = max(1, int(F * 0.002))
+    cover = ndimage.binary_dilation(part, iterations=grow)
     src = face & skin & ~ndimage.binary_dilation(cover, iterations=2) & (D < LO * 1.5)
-    fill = pull_push(I, src.astype(np.float32))
-    fill = ndimage.gaussian_filter(fill, (F * 0.003, F * 0.003, 0))
+    smooth = ndimage.gaussian_filter(pull_push(I, src.astype(np.float32)), (F * 0.003, F * 0.003, 0))
+    fill = _inpaint(I, cover, F, smooth)
     k = np.maximum(ndimage.gaussian_filter(cover.astype(np.float32), 1.0), part)[..., None]
     base = full.copy()
     base[y0:y1, x0:x1, :3] = I * (1 - k) + fill * k
     character = Image.fromarray(base.round().clip(0, 255).astype(np.uint8), 'RGBA')
+
+    # part layers: the original image, shown through a layer mask that covers everything painted
+    # over for this part - so the layers always hide the repainted face completely, and put
+    # together give exactly the original. The layer holds the image a bit further around the part
+    # too (hidden by the mask), so a part can be extended by painting the mask white.
+    parts = []
+    for n, pm in found:
+        m = ndimage.binary_dilation(pm, iterations=grow + 4)
+        m = np.maximum(m, ndimage.gaussian_filter(m.astype(np.float32), 1.0))
+        ys, xs = np.nonzero(m > 0.01)
+        pad = int(F * 0.04) + 4
+        by0, by1 = max(0, ys.min() - pad), min(shape[0], ys.max() + 1 + pad)
+        bx0, bx1 = max(0, xs.min() - pad), min(shape[1], xs.max() + 1 + pad)
+        parts.append((n, Image.fromarray(full[y0 + by0:y0 + by1, x0 + bx0:x0 + bx1].round().clip(0, 255).astype(np.uint8), 'RGBA'),
+                      Image.fromarray((m[by0:by1, bx0:bx1] * 255).round().astype(np.uint8), 'L'),
+                      int(x0 + bx0), int(y0 + by0)))
 
     parts.sort(key=lambda p: ORDER.index(p[0]))
     return character, parts
