@@ -24,7 +24,7 @@ The project is shared via a public GitHub repo (`till42/Transparentize`, no lice
 | File | Role |
 | --- | --- |
 | `Start.bat` | Creates a venv in `%LOCALAPPDATA%\Transparentize\venv`, installs `requirements.txt` when it changes, and starts the GUI |
-| `Transparentize.pyw` | tkinter GUI (folder in, folder out, options, a "Layered PSD" checkbox, scoring buttons, a log) |
+| `Transparentize.pyw` | tkinter GUI (folder in, folder out, options, a "Layered PSD" checkbox, a log) |
 | `transparentize_core.py` | Background removal (`cut_out`) and the batch driver (`process_folder`) |
 | `face_layers.py` | Face splitting and PSD writing (`split_face`, `save_psd`, `make_psd`); also runs as a CLI: `python face_layers.py in.png [out.psd]` |
 | `score.py` | Scores the face split against hand-corrected reference PSDs (see *Test setup and scoring*) |
@@ -163,7 +163,7 @@ game: `D:\Projects\Gingerbread Whorehouse\Gingerbread House\Assets\Scene Assets\
   Surprised = Brows Up + Eyes Surprised + Mouth Surprised.
 - They are **not** the same drawings as the 6K dialog faces (the head was redrawn for each outfit),
   so they can't be laid over those.
-- Instead, `score.py --import <psd>` (GUI: *Add test faces from a layered PSD*) puts the pose and
+- Instead, `score.py --import <psd>` puts the pose and
   one expression's layers together into a test image and keeps those layers as the exact answer.
 - Imported so far: `Gretel Stand Back Shirt` (8 expressions) and `Gretel Kneel Side Undies` (7),
   15 test faces. Their faces are smaller (about 300 px) than the 6K dialog art.
@@ -176,10 +176,8 @@ game: `D:\Projects\Gingerbread Whorehouse\Gingerbread House\Assets\Scene Assets\
 for faces without a reference. Correct its layer masks in Affinity and export it as
 `<name>.ref.psd`. The six 6K Gretel expressions and Rosina are in the folder without references.
 
-**Running it:** in the GUI, the *Testing (face layers)* section has **Score**, **Score and save as
-baseline**, **Add test faces from a layered PSD** and **Open test folder**. They run `score.py` in
-its own process (Cancel stops it) and show its report in the log. From the command line, use the
-venv's Python (`%LOCALAPPDATA%\Transparentize\venv\Scripts\python.exe`):
+**Running it** (command line only; the GUI had buttons for a while, removed because the user
+doesn't need them). Use the venv's Python, `%LOCALAPPDATA%\Transparentize\venv\Scripts\python.exe`:
 - `python score.py`: all faces with a reference. `--only <names>` for some faces; `--no-sam` and
   `--no-parser` to switch models off.
 - `python score.py --baseline` saves the run as `baseline.json`. Later runs print the change
